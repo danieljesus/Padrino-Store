@@ -174,6 +174,9 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
     stallMs = STALL_MS,
     // The waits for a busy host (429/5xx), injectable like stallMs so a test can pass seconds.
     busyRetryDelays = BUSY_RETRY_DELAYS,
+    // How many downloads from DIFFERENT services run at once; the native engine shares its 64-connection
+    // pool across them (each gets a fair 64/N). Same-host and console-installer jobs still run serially.
+    maxParallelDownloads = 4,
     // The package helper (pkg-helper.js), whose links keep working once the app has closed; without
     // one, a package the console takes from the app is served by the app itself.
     helper = null,
@@ -190,7 +193,10 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
     // and cut them, so the console stays awake while the app runs with one.
     const serving = /* @__PURE__ */ new Set();
     let jobs = [];
-    let active2 = null;
+    // Jobs running right now, each on its own native lane: job object -> { job, task, cancel,
+    // transferring, restarting, streamed }. Several run at once (different services); pump() decides.
+    const active = /* @__PURE__ */ new Map();
+    const maxActive = Math.max(1, maxParallelDownloads || 4);
     // The clocks of the waits for a busy host (BUSY_RETRY_DELAYS): each waiting job has one, and it
     // asks the queue to start that job again when its own wait is over.
     const retryTimers = /* @__PURE__ */ new Map();
@@ -488,6 +494,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       }
     }
     function stallWatch(job2, task) {
+      const ctx = active.get(job2);
       const began = Date.now();
       let moved = began, best = -1, gaps = [];
       // A gateway that sends a few seconds and then asks a minute's wait, over and over, never stays
@@ -504,7 +511,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       const restart = (relink, line) => {
         console.log(`[download-queue] ${job2.id}: ${line}${relink ? ", with a new link from the source" : ""}`);
         if (relink) delete job2.options;
-        active2.restarting = true;
+        ctx.restarting = true;
         task.cancel();
       };
       return (progress) => {
@@ -527,7 +534,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           best = bytes;
           moved = now;
           const idle = gaps.reduce((sum, item) => sum + item.gap, 0);
-          if (active2?.restarting || now - began < idleWindow || idle < idleWindow * 0.75 || !restartsAfterStall(job2)) return;
+          if (ctx?.restarting || now - began < idleWindow || idle < idleWindow * 0.75 || !restartsAfterStall(job2)) return;
           if ((job2.idleRestarts || 0) >= STALL_RESTARTS) return;
           job2.idleRestarts = (job2.idleRestarts || 0) + 1;
           // Every second one asks FileKeeper's form for a new link: whether a fresh link or a fresh
@@ -537,7 +544,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           return;
         }
         const quiet = Date.now() - moved;
-        if (filekeeper && !active2?.restarting && progress.state === "downloading" && quiet >= quickMs && job2.quickRelink !== false) {
+        if (filekeeper && !ctx?.restarting && progress.state === "downloading" && quiet >= quickMs && job2.quickRelink !== false) {
           // A new link that went quiet as well: the gateway is not refusing the link, so another one
           // will not help either, and this download waits it out with the rules below.
           if (job2.quickRelinkAt) {
@@ -553,7 +560,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
             return;
           }
         }
-        if (active2?.restarting || quiet < stallMs || !["connecting", "downloading"].includes(progress.state) || !restartsAfterStall(job2)) return;
+        if (ctx?.restarting || quiet < stallMs || !["connecting", "downloading"].includes(progress.state) || !restartsAfterStall(job2)) return;
         if ((job2.stalls || 0) >= STALL_RESTARTS) return;
         job2.stalls = (job2.stalls || 0) + 1;
         // Only FileKeeper's link comes from a form the app posts again; DataNodes' needs the browser.
@@ -600,6 +607,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       return `code=0x${code || "none"}${reason ? ` ${reason}` : ""}`;
     };
     async function install(job2) {
+      const ctx = active.get(job2) || {};
       const paths = job2.packages ?? [job2.downloadDestination || job2.artifact.destination];
       const backport = (path) => /backport/i.test(path);
       const installed = [];
@@ -612,7 +620,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           job2.message = "";
           change();
           const task = packages.install({ path, name: job2.title });
-          active2.task = task;
+          ctx.task = task;
           const off = task.subscribe((progress) => {
             job2.written = progress.written || 0;
             job2.total = progress.total ?? null;
@@ -770,6 +778,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
     };
     // One ask of the console: it either takes the link or says no.
     var handOver = async (job2, url, link) => {
+      const ctx = active.get(job2) || {};
       let task;
       // How long the console took to say no: an immediate no never tried to fetch, a late one did.
       const asked = Date.now();
@@ -789,7 +798,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           settle(false);
           return;
         }
-        active2.task = task;
+        ctx.task = task;
         // Accepted once the console reports bytes, or has said nothing against it within the watch.
         off = task.subscribe((progress) => {
           if (progress.written > 0) settle(true);
@@ -811,6 +820,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       return { task, accepted };
     };
     async function streamed(job2, signal) {
+      const ctx = active.get(job2) || {};
       const options = job2.options;
       const format = String(job2.release.format || "binary").toLowerCase();
       if (!canInstall() || job2.streamTried || job2.written || job2.output || !STREAMABLE.includes(format) || !options?.url || options.pieces || Object.keys(options.headers || {}).length) return false;
@@ -897,20 +907,21 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       return true;
     }
     async function execute(job2) {
+      const ctx = active.get(job2) || {};
       let task;
       let unsubscribe;
       if (job2.install) {
         try {
           await install(job2);
         } finally {
-          active2 = null;
+          active.delete(job2);
           pump();
         }
         return;
       }
       try {
-        active2.cancel = cancellation();
-        const signal = active2.cancel.signal;
+        ctx.cancel = cancellation();
+        const signal = ctx.cancel.signal;
         job2.state = "resolving";
         job2.error = "";
         change();
@@ -983,7 +994,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           job2.options = { ...job2.options, url: origin, browserUrl: origin };
           console.log(`[download-queue] ${job2.id}: a link served by an earlier session was rebuilt from ${origin}`);
         }
-        active2.transferring = true;
+        ctx.transferring = true;
         const rangeBytes = fs.exists(job2.downloadDestination + ".part")
           ? job2.checkpointRangeBytes || job2.options.rangeBytes || 16 * 1024 * 1024
           : 4 * 1024 * 1024;
@@ -992,7 +1003,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           change();
         }
         task = downloads.enqueue({ ...job2.options, rejectHtml: true, mirrors: void 0, connections: 64, adaptive: true, rangeBytes: job2.options.rangeBytes, destination: job2.downloadDestination, storageRoot: job2.root, recoverCompleted: true });
-        active2.task = task;
+        ctx.task = task;
         const stalled = stallWatch(job2, task);
         unsubscribe = task.subscribe((progress) => {
           if (job2.state === "pausing") return;
@@ -1037,7 +1048,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       } catch (error2) {
         console.log("[download-queue] transfer stopped:", error2.message);
         // Stopped by stallWatch: it starts over at once, as Pause and Resume would.
-        if (active2.restarting && job2.state !== "pausing" && !job2.cancelling) {
+        if (ctx.restarting && job2.state !== "pausing" && !job2.cancelling) {
           job2.state = "queued";
           job2.error = "";
           return;
@@ -1057,7 +1068,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         const expired = !refused && job2.capturedLink && unwritten && /HTTP (?:401|403|404|410)/.test(cause(error2.message));
         if (expired) console.log("[download-queue] the captured link expired while queued; asking for the check again");
         const browser = !refused && (expired || error2 instanceof BrowserRequired || /browser verification required/i.test(cause(error2.message)));
-        const retried = job2.state !== "pausing" && !job2.cancelling && browser && active2.transferring && reresolve(job2);
+        const retried = job2.state !== "pausing" && !job2.cancelling && browser && ctx.transferring && reresolve(job2);
         // A busy host (429/5xx) still has the file: the wait arms itself and the queue asks again,
         // 3 minutes later and then 10 (BUSY_RETRY_DELAYS). Past those, it fails as any source does.
         const busy = !refused && !browser && !retried && job2.state !== "pausing" && !job2.cancelling && BUSY_ANSWER.test(cause(error2.message)) && (job2.busyRetries || 0) < busyRetryDelays.length;
@@ -1079,8 +1090,8 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         unsubscribe?.();
         if (job2.state === "pausing") job2.state = "paused";
         if (COMPLETE.includes(job2.state)) delete job2.launches;
-        const restarted = active2.restarting && job2.state === "queued";
-        active2 = null;
+        const restarted = ctx.restarting && job2.state === "queued";
+        active.delete(job2);
         // A cancelled download's files are deleted after the queue moves on: deleting tens of GB from a
         // USB drive can take long, and the next download sat "queued" at 0 MB the whole time.
         if (job2.cancelling) void forgetCancelled(job2);
@@ -1309,6 +1320,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       return true;
     }
     async function extract(job2, files, streamed) {
+      const ctx = active.get(job2) || {};
       const options = extraction(job2, files);
       const downloaded = { written: job2.written, total: job2.total };
       let estimate = files.reduce((sum, path) => sum + (fs.stat(path)?.size || 0), 0) || null;
@@ -1354,7 +1366,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       let result;
       try {
         if (streamed) {
-          active2.task = streamed.task;
+          ctx.task = streamed.task;
           sample = { at: Date.now(), bytes: streamed.written };
           report(streamed.written);
           const off = streamed.task.subscribe(follow);
@@ -1387,7 +1399,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           const passwords = [listed, ...KNOWN_PASSWORDS.filter((password) => password !== listed)];
           for (let index = 0; !result; index++) {
             const task = archives.extract(passwords[index] === void 0 ? unlocked : { ...unlocked, password: passwords[index] });
-            active2.task = task;
+            ctx.task = task;
             const off = task.subscribe(follow);
             try {
               result = await task.done;
@@ -1522,6 +1534,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       return [...new Set(paths)].filter((path) => managed(path) && !jobs.some((other) => other !== job2 && [other.artifact.destination, other.downloadDestination, other.output, other.publishTo].some((owned2) => owned2 && (owned2 === path || owned2.startsWith(`${path}/`)))));
     }
     async function executeSet(job2, signal) {
+      const ctx = active.get(job2) || {};
       if (job2.release.unavailableReason) throw new Error(job2.release.unavailableReason);
       const root2 = storageIdentity(job2);
       if (!job2.rootIdentity) job2.rootIdentity = root2;
@@ -1535,7 +1548,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       let streamed = null;
       try {
         for (let index = 0; index < job2.parts.length; index++) {
-          if (!streamed && index > 0 && job2.parts[0].completed && fs.exists(job2.parts[0].destination)) streamed = active2.streamed = await streamSet(job2);
+          if (!streamed && index > 0 && job2.parts[0].completed && fs.exists(job2.parts[0].destination)) streamed = ctx.streamed = await streamSet(job2);
           job2.partIndex = index;
           const part = job2.parts[index];
           if (job2.state === "pausing") return;
@@ -1547,7 +1560,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           }
           job2.state = "resolving";
           job2.message = t("downloads.part", { part: index + 1, parts: job2.parts.length });
-          active2.transferring = false;
+          ctx.transferring = false;
           change();
           const source2 = job2.release.parts[index].sources[part.sourceIndex || 0];
           job2.currentSource = source2;
@@ -1561,7 +1574,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           storageIdentity(job2);
           if (!fs.exists(part.destination) && fs.diskUsage(job2.root).free < setNeed(job2, streamed?.written) + MARGIN2)
             throw new Error("Not enough space for the remaining volumes and their extraction. Free space and resume.");
-          active2.transferring = true;
+          ctx.transferring = true;
           const rangeBytes = fs.exists(part.destination + ".part")
             ? part.checkpointRangeBytes || part.options.rangeBytes || 32 * 1024 * 1024
             : 4 * 1024 * 1024;
@@ -1578,7 +1591,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
             storageRoot: job2.root,
             recoverCompleted: true
           });
-          active2.task = task;
+          ctx.task = task;
           const off = task.subscribe((progress) => {
             if (job2.state === "pausing") return;
             if (ACTIVE.includes(progress.state)) job2.state = progress.state;
@@ -1619,7 +1632,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           if (refusal) throw new Error(refusal);
         }
       } finally {
-        delete active2.streamed;
+        delete ctx.streamed;
         if (streamed && (job2.state === "pausing" || job2.parts.some((part) => !part.completed))) {
           streamed.task.cancel();
           await streamed.done;
@@ -1711,14 +1724,45 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
     function ready(job2) {
       return job2.state === "queued" && (!(job2.retryAt || 0) || (job2.retryAt || 0) <= Date.now());
     }
-    function pump(first) {
-      // An open verification no longer holds the queue: what is queued downloads meanwhile.
-      if (active2) return;
-      const job2 = first && ready(first) ? first : jobs.find(ready);
-      if (!job2) return;
+    // The service a job downloads from, so two files are never pulled from one host at once. Uses the
+    // resolved URL when there is one, else the catalog URL, else the source kind.
+    function hostKey(job2) {
+      const source2 = job2.parts ? (job2.currentSource || job2.release.parts?.[0]?.sources?.[0]) : job2.release;
+      const url = job2.options?.url || source2?.url || source2?.browserUrl || "";
+      try {
+        return webURL(url).host || sourceKind(source2) || "?";
+      } catch {
+        return sourceKind(source2) || "?";
+      }
+    }
+    // A job that may hand a package to the console's installer, which takes one at a time: it runs
+    // alone. Only on a console that installs; a plain download kept in Padrino Store ("here") does not.
+    function consoleBound(job2) {
+      if (!canInstall()) return false;
+      if (job2.install) return true;
+      if (job2.streamMode === "here") return false;
+      return STREAMABLE.includes(String(job2.release?.format || "binary").toLowerCase());
+    }
+    function canStart(job2) {
+      if (active.has(job2) || !ready(job2)) return false;
+      // A console-installer job runs by itself, and nothing starts alongside one.
+      for (const other of active.values()) if (consoleBound(other.job)) return false;
+      if (consoleBound(job2)) return active.size === 0;
+      if (active.size >= maxActive) return false;
+      // One file at a time per service, so a host is never asked for two downloads together.
+      for (const other of active.values()) if (hostKey(other.job) === hostKey(job2)) return false;
+      return true;
+    }
+    function startJob(job2) {
       forgetRetry(job2);
-      active2 = { job: job2, task: null };
+      active.set(job2, { job: job2, task: null });
       void execute(job2);
+    }
+    // Starts every job that can run now: downloads from different services run together (the native
+    // engine shares its 64-connection pool across them); same-host and installer jobs stay serial.
+    function pump(first) {
+      if (first && canStart(first)) startJob(first);
+      for (const job2 of jobs.slice()) if (canStart(job2)) startJob(job2);
     }
     // A drive is the id in its downloads/.drive-id, written the first time a download uses it: the
     // root's device:inode changes with every boot on a USB drive, the file stays.
@@ -2032,7 +2076,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       delete job2.captureFile;
     }
     function continueJob(job2, url, verifiedOptions) {
-      if (job2.state !== "awaiting-browser" || active2?.job === job2) return;
+      if (job2.state !== "awaiting-browser" || active.has(job2)) return;
       webURL(url);
       if (!(job2.parts?.[job2.partIndex]?.written ?? job2.written) && job2.rootIdentity && !job2.adopted) {
         for (const path of partialFiles(job2)) if (fs.exists(path)) fs.remove(path);
@@ -2172,7 +2216,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         });
         console.log("[browser-capture] handoff finished; state:", job2.state);
       } catch (error2) {
-        if (!current() && !(handingOff && jobs.includes(job2) && job2.state === "queued" && active2?.job !== job2)) return;
+        if (!current() && !(handingOff && jobs.includes(job2) && job2.state === "queued" && !active.has(job2))) return;
         console.log("[browser-capture] failed:", error2.message);
         session.cancel.cancel();
         session.task?.cancel();
@@ -2294,7 +2338,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         });
         console.log("[browser-capture] handoff finished; state:", job2.state);
       } catch (error2) {
-        if (!current() && !(handingOff && jobs.includes(job2) && job2.state === "queued" && active2?.job !== job2)) return;
+        if (!current() && !(handingOff && jobs.includes(job2) && job2.state === "queued" && !active.has(job2))) return;
         console.log("[browser-capture] failed:", error2.message);
         session.cancel.cancel();
         session.task?.cancel();
@@ -2388,7 +2432,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           jobs.pop();
           throw error2;
         }
-        if (active2) console.log(`[download-queue] ${id} queued behind ${active2.job.id} (${active2.job.state})`);
+        if (active.size >= maxActive) console.log(`[download-queue] ${id} queued behind ${active.size} running download(s)`);
         pump();
         return id;
       },
@@ -2399,10 +2443,11 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           forgetRetry(job2);
           delete job2.retryAt;
           job2.state = "paused";
-        } else if (active2?.job === job2 && ACTIVE.includes(job2.state)) {
+        } else if (active.has(job2) && ACTIVE.includes(job2.state)) {
           job2.state = "pausing";
-          active2.cancel?.cancel();
-          active2.task?.cancel();
+          const ctx = active.get(job2);
+          ctx.cancel?.cancel();
+          ctx.task?.cancel();
         }
         change();
       },
@@ -2442,7 +2487,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       },
       async restart(id) {
         const job2 = find(id);
-        if (!["paused", "failed", "awaiting-browser"].includes(job2.state) || active2?.job === job2) return;
+        if (!["paused", "failed", "awaiting-browser"].includes(job2.state) || active.has(job2)) return;
         // A partial this app did not write ("adopted", left by an earlier session) is what the last
         // attempt stopped on: its checkpoint names another run and can never be resumed. Retry is the
         // player asking to start over, so that partial goes with the rest; refusing here left the task
@@ -2474,7 +2519,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       },
       remove(id) {
         const job2 = find(id);
-        if (!["paused", "failed", "awaiting-browser", ...COMPLETE].includes(job2.state) || active2?.job === job2) return;
+        if (!["paused", "failed", "awaiting-browser", ...COMPLETE].includes(job2.state) || active.has(job2)) return;
         stopCapture(job2);
         // A removed row stops serving its package: the console's download of it stops too.
         if (job2.proxy && !job2.proxy.done) {
@@ -2577,12 +2622,14 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         if (found) change();
         return found;
       },
-      /** Frees the engine's one archive task, for the updater: a set extracting while it downloads extracts after its download instead. */
+      /** Frees the engine's archive tasks, for the updater: a set extracting while it downloads extracts after its download instead. */
       async yieldArchives() {
-        const streamed = active2?.streamed;
-        if (streamed) {
-          streamed.task.cancel();
-          await streamed.done;
+        for (const ctx of active.values()) {
+          const streamed = ctx.streamed;
+          if (streamed) {
+            streamed.task.cancel();
+            await streamed.done;
+          }
         }
       },
       /** Whether the queue keeps the console awake: some download is queued or running. */
@@ -2593,7 +2640,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       async cancel(id) {
         const job2 = find(id);
         if (COMPLETE.includes(job2.state) || job2.state === "removing") return;
-        if (active2?.job === job2) {
+        if (active.has(job2)) {
           job2.cancelling = true;
           this.pause(id);
           return;

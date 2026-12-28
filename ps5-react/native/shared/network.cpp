@@ -29,7 +29,9 @@
 #include <pthread.h>
 #include <random>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 #include <sys/socket.h>
 
 namespace network {
@@ -657,6 +659,19 @@ struct Window {
   }
 };
 
+// A download thread's own curl state: its multi handle and its slice of transfers. Each concurrent
+// download runs on one Lane, so no two threads touch the same multi handle (curl_multi is not
+// thread-safe). The 64-connection ceiling is kept across lanes by the fair share in run_job, not by curl.
+struct Lane {
+  CURLM* multi = nullptr;
+  // Fixed array like the old shared pool: Transfer holds atomics, so it is neither copyable nor
+  // movable and cannot live in a vector. Only the first `connections` handles are created; the rest
+  // stay null and are never scheduled (the job_cap gate keeps in-flight at or below that count).
+  std::array<Transfer, max_connections> transfers{};
+  std::size_t rate_turn = 0;
+  std::uint64_t perform_us = 0;
+};
+
 class Service {
 public:
   // `files`: the service that writes downloads to disk. The other one runs only requests whose answer
@@ -676,20 +691,23 @@ private:
   std::deque<Write> writes_, syncs_;
   std::vector<Block*> free_;
   std::array<Block, block_count> blocks_{};
-  std::array<Transfer, max_connections> transfers_{};
-  CURLM* multi_ = nullptr;
+  // Downloads running at once (file service). The per-download connection share is 64/active, so the
+  // sum across lanes stays at or under the 64-connection ceiling without a shared counter.
+  std::atomic<unsigned> active_downloads_{0};
+  // Worker threads currently running a job, guarded by mutex_; the dispatcher caps it at max_parallel.
+  unsigned running_workers_ = 0;
   std::atomic<bool> stopping_{false}, writer_stopping_{false};
   std::atomic<unsigned> write_max_us_{0}, sync_max_us_{0};
   std::atomic<std::uint64_t> write_calls_{0}, write_bytes_{0};
   // The rate limit: a budget of bytes refilled each pass of the transfer loop, which callbacks spend.
   // Only the network thread touches the budget; the limit itself is set from JavaScript's thread.
   std::atomic<std::uint64_t> rate_limit_{0};
+  // Guards the shared rate budget below, which several download lanes may spend at once.
+  std::mutex rate_mutex_;
   double rate_budget_ = 0;
   Clock::time_point rate_refilled_{};
-  std::size_t rate_turn_ = 0;
   void refill_rate(Clock::time_point now);
-  void resume_rate_paused(Job& job);
-  std::uint64_t perform_us_ = 0;
+  void resume_rate_paused(Job& job, Lane& lane);
   pthread_t network_thread_{}, sync_thread_{};
   std::array<pthread_t, writer_count> writer_threads_{};
   unsigned writers_started_ = 0;
@@ -731,16 +749,16 @@ private:
     unsigned seen = slot.load();
     while (us > seen && !slot.compare_exchange_weak(seen, us)) {}
   }
-  void log_stats(const Job& job, unsigned allowed, std::uint64_t& previous_received, std::uint64_t& previous_written);
+  void log_stats(const Job& job, unsigned allowed, Lane& lane, std::uint64_t& previous_received, std::uint64_t& previous_written);
   void run_job(const std::shared_ptr<Job>& job);
-  bool prepare(Job& job);
-  bool probe_source(Job& job, unsigned source);
-  bool check_sample(Job& job);
-  void verify_mirrors(Job& job);
-  CURLcode perform_probe(Transfer& probe);
+  bool prepare(Job& job, Lane& lane);
+  bool probe_source(Job& job, Lane& lane, unsigned source);
+  bool check_sample(Job& job, Lane& lane);
+  void verify_mirrors(Job& job, Lane& lane);
+  CURLcode perform_probe(Transfer& probe, Lane& lane);
   bool configure(Transfer& t);
   void finish_transfer(Transfer& t);
-  void snapshot(Job& job, unsigned allowed, Clock::time_point now, Clock::time_point& previous,
+  void snapshot(Job& job, unsigned allowed, Lane& lane, Clock::time_point now, Clock::time_point& previous,
                 std::uint64_t& previous_written);
   static std::size_t body(char* bytes, std::size_t size, std::size_t count, void* opaque);
   static std::size_t header(char* bytes, std::size_t size, std::size_t count, void* opaque);
@@ -772,24 +790,12 @@ bool Service::start() {
   }
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { error_ = "curl initialization failed"; stop(); return false; }
   curl_started_ = true;
-  multi_ = curl_multi_init();
-  if (!multi_) { error_ = "curl multi initialization failed"; stop(); return false; }
+  // Each download creates its own multi handle and transfers (a Lane) when it runs; see run_job.
   for (Block& block : blocks_) {
     if (!files_) break;
     block.data = static_cast<char*>(std::malloc(block_size));
     if (!block.data) { error_ = "download buffer allocation failed"; stop(); return false; }
     free_.push_back(&block);
-  }
-  // The idle-connection cache defaults to four per handle, and every cached TLS session costs heap.
-  if (curl_multi_setopt(multi_, CURLMOPT_MAXCONNECTS, static_cast<long>(max_connections)) != CURLM_OK ||
-      curl_multi_setopt(multi_, CURLMOPT_MAX_HOST_CONNECTIONS, static_cast<long>(max_connections)) != CURLM_OK ||
-      curl_multi_setopt(multi_, CURLMOPT_MAX_TOTAL_CONNECTIONS, static_cast<long>(max_connections)) != CURLM_OK) {
-    error_ = "curl connection limit configuration failed"; stop(); return false;
-  }
-  for (Transfer& t : transfers_) {
-    t.owner = this;
-    t.curl = curl_easy_init();
-    if (!t.curl) { error_ = "curl handle allocation failed"; stop(); return false; }
   }
   for (auto& thread : writer_threads_) {
     if (!files_) break;
@@ -808,7 +814,8 @@ void Service::stop() {
   stopping_ = true;
   { std::lock_guard lock(mutex_); for (const auto& job : jobs_) job->cancelled = true; }
   wake_.notify_all();
-  if (multi_) curl_multi_wakeup(multi_);
+  // The dispatcher returns only once every download worker has finished and cleaned up its own Lane,
+  // so joining it here drains all in-flight downloads before the shared buffers and curl go away.
   if (network_started_) pthread_join(network_thread_, nullptr);
   network_started_ = false;
   writer_stopping_ = true;
@@ -817,13 +824,6 @@ void Service::stop() {
   for (unsigned i = 0; i < writers_started_; ++i) pthread_join(writer_threads_[i], nullptr);
   if (sync_started_) pthread_join(sync_thread_, nullptr);
   writers_started_ = 0; sync_started_ = false;
-  for (Transfer& t : transfers_) {
-    if (t.headers) curl_slist_free_all(t.headers);
-    if (t.curl) curl_easy_cleanup(t.curl);
-    t.headers = nullptr; t.curl = nullptr; t.job.reset();
-  }
-  if (multi_) curl_multi_cleanup(multi_);
-  multi_ = nullptr;
   for (Block& block : blocks_) { std::free(block.data); block.data = nullptr; }
   free_.clear(); jobs_.clear(); waiting_.clear(); writes_.clear();
   if (curl_started_) curl_global_cleanup();
@@ -859,7 +859,7 @@ std::uint32_t Service::enqueue(Request request, std::string& error) {
 void Service::cancel(std::uint32_t id) {
   std::lock_guard lock(mutex_);
   for (const auto& job : jobs_) if (job->snapshot.id == id) job->cancelled = true;
-  if (multi_) curl_multi_wakeup(multi_);
+  // Each download lane notices job->cancelled within its 50 ms poll; no shared multi to wake.
 }
 
 std::vector<Snapshot> Service::poll() {
@@ -940,6 +940,9 @@ std::size_t Service::header(char* data, std::size_t size, std::size_t count, voi
 
 void Service::refill_rate(Clock::time_point now) {
   const auto limit = static_cast<double>(rate_limit_.load(std::memory_order_relaxed));
+  // The budget and its timestamp are shared across download lanes; the shared timestamp keeps the
+  // aggregate refill at the configured rate however many lanes call this each pass.
+  std::lock_guard lock(rate_mutex_);
   const double seconds = std::min(1.0, std::chrono::duration<double>(now-rate_refilled_).count());
   rate_refilled_ = now;
   if (!limit) { rate_budget_ = 0; return; }
@@ -948,17 +951,19 @@ void Service::refill_rate(Clock::time_point now) {
 }
 
 // Resumes transfers the limit paused, starting one further along each pass so none waits long.
-void Service::resume_rate_paused(Job& job) {
+void Service::resume_rate_paused(Job& job, Lane& lane) {
   const bool capped = rate_limit_.load(std::memory_order_relaxed) != 0;
-  for (std::size_t step = 0; step < transfers_.size(); ++step) {
-    Transfer& t = transfers_[(rate_turn_+step) % transfers_.size()];
+  double budget;
+  { std::lock_guard lock(rate_mutex_); budget = rate_budget_; }
+  for (std::size_t step = 0; step < lane.transfers.size(); ++step) {
+    Transfer& t = lane.transfers[(lane.rate_turn+step) % lane.transfers.size()];
     if (!t.active || !t.rate_paused) continue;
-    if (capped && rate_budget_ < 64.0*1024) { rate_turn_ = (rate_turn_+step) % transfers_.size(); return; }
+    if (capped && budget < 64.0*1024) { lane.rate_turn = (lane.rate_turn+step) % lane.transfers.size(); return; }
     t.rate_paused = false;
     const auto result = curl_easy_pause(t.curl, CURLPAUSE_CONT);
     if (result != CURLE_OK) { job.fail(curl_easy_strerror(result)); return; }
   }
-  rate_turn_ = (rate_turn_+1) % transfers_.size();
+  lane.rate_turn = (lane.rate_turn+1) % lane.transfers.size();
 }
 
 std::size_t Service::body(char* data, std::size_t size, std::size_t count, void* opaque) {
@@ -995,6 +1000,8 @@ std::size_t Service::body(char* data, std::size_t size, std::size_t count, void*
     if (!keep) return length;
     if (!job.request.unlimited && t.owner->rate_limit_.load(std::memory_order_relaxed)) {
       // Over the budget: curl hands these bytes back once the transfer loop resumes the transfer.
+      // Several download lanes share the budget, so the spend is guarded.
+      std::lock_guard lock(t.owner->rate_mutex_);
       if (t.owner->rate_budget_ < static_cast<double>(keep)) { t.rate_paused = true; return CURL_WRITEFUNC_PAUSE; }
       t.owner->rate_budget_ -= static_cast<double>(keep);
     }
@@ -1071,42 +1078,42 @@ bool Service::configure(Transfer& t) {
   return ok;
 }
 
-CURLcode Service::perform_probe(Transfer& probe) {
-  // Probe through the same multi handle so its TCP/TLS connection can be reused.
+CURLcode Service::perform_probe(Transfer& probe, Lane& lane) {
+  // Probe through the lane's multi handle so its TCP/TLS connection can be reused.
   CURLcode result = CURLE_FAILED_INIT;
-  if (curl_multi_add_handle(multi_, probe.curl) != CURLM_OK) {
+  if (curl_multi_add_handle(lane.multi, probe.curl) != CURLM_OK) {
     probe.error = "could not schedule range probe"; return CURLE_FAILED_INIT;
   }
   bool done = false;
   while (!done && !probe.job->cancelled) {
     int running = 0;
-    const auto state = curl_multi_perform(multi_, &running);
+    const auto state = curl_multi_perform(lane.multi, &running);
     if (state != CURLM_OK) { probe.error = curl_multi_strerror(state); break; }
     int left = 0;
-    while (CURLMsg* message = curl_multi_info_read(multi_, &left)) {
+    while (CURLMsg* message = curl_multi_info_read(lane.multi, &left)) {
       if (message->msg == CURLMSG_DONE && message->easy_handle == probe.curl) {
         result = message->data.result; done = true;
       }
     }
-    if (!done) curl_multi_poll(multi_, nullptr, 0, 50, nullptr);
+    if (!done) curl_multi_poll(lane.multi, nullptr, 0, 50, nullptr);
   }
-  curl_multi_remove_handle(multi_, probe.curl);
+  curl_multi_remove_handle(lane.multi, probe.curl);
   return probe.job->cancelled ? CURLE_ABORTED_BY_CALLBACK : result;
 }
 
-bool Service::probe_source(Job& job, unsigned source_index) {
-  Transfer& probe = transfers_[0];
+bool Service::probe_source(Job& job, Lane& lane, unsigned source_index) {
+  Transfer& probe = lane.transfers[0];
   probe.probe = true; probe.source = source_index;
   CURLcode result = CURLE_FAILED_INIT;
   for (unsigned attempt = 1;; ++attempt) {
     probe.accepted = 0;
     if (!configure(probe)) { job.fail(probe.error); return false; }
-    result = perform_probe(probe); probe.result = result;
+    result = perform_probe(probe, lane); probe.result = result;
     if (job.cancelled) return false;
     if (attempt >= std::min(6u, attempt_limit(probe))) break;
     ++job.retries;
     const auto retry_at = Clock::now()+retry_delay(probe, attempt);
-    while (!job.cancelled && Clock::now() < retry_at) curl_multi_poll(multi_, nullptr, 0, 50, nullptr);
+    while (!job.cancelled && Clock::now() < retry_at) curl_multi_poll(lane.multi, nullptr, 0, 50, nullptr);
   }
   if (job.cancelled) return false;
   if (job.request.reject_html && denied(probe)) { job.fail(probe.error); return false; }
@@ -1156,13 +1163,13 @@ bool Service::probe_source(Job& job, unsigned source_index) {
 
 // Keeps the mirrors that serve exactly the primary's bytes: same size, and the same strong ETag (or,
 // without one, a SHA-256 that verifies the whole file at the end).
-void Service::verify_mirrors(Job& job) {
-  Transfer& probe = transfers_[0];
+void Service::verify_mirrors(Job& job, Lane& lane) {
+  Transfer& probe = lane.transfers[0];
   for (const auto& url : job.request.mirrors) {
     if (job.cancelled) break;
     job.mirrors.push_back(url);
     probe.probe = true; probe.source = 0; probe.mirror = static_cast<unsigned>(job.mirrors.size()); probe.accepted = 0;
-    const bool same = configure(probe) && perform_probe(probe) == CURLE_OK && probe.status == 206 && probe.content_range &&
+    const bool same = configure(probe) && perform_probe(probe, lane) == CURLE_OK && probe.status == 206 && probe.content_range &&
       probe.range_begin == 0 && probe.range_end == 0 && probe.range_total == job.total &&
       (job.etag.empty() ? !job.request.sha256.empty() : probe.etag == job.etag);
     if (!same) {
@@ -1175,16 +1182,16 @@ void Service::verify_mirrors(Job& job) {
 
 // Without a strong ETag the server cannot promise that kept ranges still match its file, so before
 // appending, the tail of the last completed range is downloaded again and compared with the partial.
-bool Service::check_sample(Job& job) {
+bool Service::check_sample(Job& job, Lane& lane) {
   std::size_t last = job.completed.size();
   while (last && !job.completed[last-1]) --last;
   if (!last) return true;
   const auto end = std::min(job.total, last*job.request.range_bytes);
   const auto length = std::min<std::uint64_t>(64*1024, end-(last-1)*job.request.range_bytes);
-  Transfer& probe = transfers_[0];
+  Transfer& probe = lane.transfers[0];
   probe.probe = true; probe.source = 0; probe.mirror = 0; probe.accepted = 0;
   probe.probe_from = end-length; probe.probe_length = length;
-  const bool fetched = configure(probe) && perform_probe(probe) == CURLE_OK && probe.status == 206 && probe.content_range &&
+  const bool fetched = configure(probe) && perform_probe(probe, lane) == CURLE_OK && probe.status == 206 && probe.content_range &&
     probe.range_begin == end-length && probe.range_end == end-1 && probe.range_total == job.total &&
     probe.sample.size() == length && (job.last_modified.empty() || probe.last_modified == job.last_modified);
   probe.probe_from = 0; probe.probe_length = 1;
@@ -1200,7 +1207,7 @@ bool Service::check_sample(Job& job) {
   return true;
 }
 
-bool Service::prepare(Job& job) {
+bool Service::prepare(Job& job, Lane& lane) {
   // The checkpoint identity this job had before the storage root left it, accepted on resume.
   std::string legacy_identity;
   if (!job.request.storage_root.empty()) {
@@ -1217,16 +1224,16 @@ bool Service::prepare(Job& job) {
     if (errno != ENOENT) { job.fail(system_error("inspect destination")); return false; }
   }
   if (job.request.pieces.empty()) {
-    if (!probe_source(job, 0)) return false;
+    if (!probe_source(job, lane, 0)) return false;
     if (job.request.expected_bytes && (!job.known || job.total != job.request.expected_bytes)) {
       job.fail("expectedBytes does not match the server file size"); return false;
     }
-    if (job.ranged) verify_mirrors(job);
+    if (job.ranged) verify_mirrors(job, lane);
   } else {
     for (const auto& piece : job.request.pieces) job.sources.push_back({piece, {}, {}, false});
     for (unsigned i = 0; i < job.sources.size(); ++i) {
       job.etag.clear(); job.last_modified.clear(); job.ranged = false; job.known = false; job.total = 0;
-      if (!probe_source(job, i)) return false;
+      if (!probe_source(job, lane, i)) return false;
       const auto& source = job.sources[i];
       for (std::uint64_t local = 0; local < source.piece.size;) {
         const auto length = source.ranged ? std::min(job.request.range_bytes, source.piece.size-local) : source.piece.size;
@@ -1309,7 +1316,7 @@ bool Service::prepare(Job& job) {
       job.fd = open(partial.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
       if (job.fd < 0) { job.fail(system_error("open partial file")); return false; }
     }
-    if (job.committed && job.etag.empty() && job.sources.empty() && !check_sample(job)) return false;
+    if (job.committed && job.etag.empty() && job.sources.empty() && !check_sample(job, lane)) return false;
   }
   if (job.fd < 0) { job.fail(system_error("open partial file (parent must exist; existing partial files require a valid checkpoint)")); return false; }
   struct stat partial_stat;
@@ -1369,7 +1376,7 @@ void Service::writer_loop() {
       --write.transfer->pending;
       --job.pending;
     }
-    if (multi_) curl_multi_wakeup(multi_);
+    // The owning lane's poll picks up the freed block within 50 ms; no shared multi to wake here.
   }
   std::free(staging);
 }
@@ -1414,15 +1421,15 @@ void Service::sync_loop() {
     record_max(sync_max_us_, started);
     job.syncing = false;
     --job.pending;
-    if (multi_) curl_multi_wakeup(multi_);
+    // The owning lane's drain poll notices job.pending fall within 50 ms.
   }
 }
 
 // Every two seconds while downloading: enough to tell network, disk and sync stalls apart on the console.
-void Service::log_stats(const Job& job, unsigned allowed, std::uint64_t& previous_received, std::uint64_t& previous_written) {
+void Service::log_stats(const Job& job, unsigned allowed, Lane& lane, std::uint64_t& previous_received, std::uint64_t& previous_written) {
   std::uint64_t received = job.committed, written = job.committed;
   unsigned active = 0, paused = 0;
-  for (const Transfer& t : transfers_) if (t.active || t.draining) {
+  for (const Transfer& t : lane.transfers) if (t.active || t.draining) {
     received += t.accepted; written += t.written.load(); ++active; paused += t.paused;
   }
   std::size_t free_blocks, queued;
@@ -1435,19 +1442,19 @@ void Service::log_stats(const Job& job, unsigned allowed, std::uint64_t& previou
     active, allowed, paused, static_cast<unsigned long long>((received-previous_received)/2048),
     static_cast<unsigned long long>((written-previous_written)/2048), (block_count-free_blocks)*block_size/1024, queued,
     job.retries, write_max_us_.exchange(0)/1000, sync_max_us_.exchange(0)/1000,
-    static_cast<unsigned long long>(perform_us_/20000), static_cast<unsigned long long>(average_write / 1024),
+    static_cast<unsigned long long>(lane.perform_us/20000), static_cast<unsigned long long>(average_write / 1024),
     static_cast<std::size_t>(std::count_if(job.mirrors.begin(), job.mirrors.end(), [](const std::string& url) { return !url.empty(); })),
     job.splits);
-  perform_us_ = 0;
+  lane.perform_us = 0;
   platform_log(line);
   previous_received = received; previous_written = written;
 }
 
-void Service::snapshot(Job& job, unsigned allowed, Clock::time_point now,
+void Service::snapshot(Job& job, unsigned allowed, Lane& lane, Clock::time_point now,
                        Clock::time_point& previous, std::uint64_t& previous_written) {
   std::uint64_t written = job.committed, received = job.committed;
   unsigned active = 0;
-  for (const Transfer& t : transfers_) if (t.active || t.draining) {
+  for (const Transfer& t : lane.transfers) if (t.active || t.draining) {
     written += t.written.load(); received += t.accepted; ++active;
   }
   std::uint64_t completed_bytes = written;
@@ -1495,15 +1502,34 @@ void Service::finish_transfer(Transfer& t) {
 }
 
 void Service::run_job(const std::shared_ptr<Job>& job) {
-  for (Transfer& t : transfers_) {
+  // This job runs on its own Lane (private multi handle and transfers), so several downloads run at
+  // once without sharing a curl multi handle. The pool is sized to the connections asked (<=64): a
+  // lone download can use all 64, while job_cap below holds concurrent ones to a fair share.
+  Lane lane;
+  lane.multi = curl_multi_init();
+  const unsigned slots = files_ ? std::min(std::max(1u, job->request.connections), max_connections) : 1u;
+  for (Transfer& t : lane.transfers) t.owner = this;
+  bool lane_ready = lane.multi != nullptr;
+  if (lane_ready) {
+    // Only `slots` handles are created; the rest stay null and never run (see the t.curl gate below).
+    for (unsigned i = 0; i < slots; ++i) {
+      lane.transfers[i].curl = curl_easy_init();
+      if (!lane.transfers[i].curl) lane_ready = false;
+    }
+    curl_multi_setopt(lane.multi, CURLMOPT_MAXCONNECTS, static_cast<long>(max_connections));
+    curl_multi_setopt(lane.multi, CURLMOPT_MAX_HOST_CONNECTIONS, static_cast<long>(max_connections));
+    curl_multi_setopt(lane.multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, static_cast<long>(max_connections));
+  }
+  for (Transfer& t : lane.transfers) {
     t.job = job; t.active = false; t.draining = false; t.probe = false; t.source = 0; t.mirror = 0;
     t.accepted = 0; t.written = 0; t.pending = 0;
   }
   { std::lock_guard lock(job->mutex); job->snapshot.state = "connecting"; }
   const bool file = !job->request.destination.empty();
-  if (files_) downloading_file = file;
-  const bool prepared = !file || prepare(*job);
-  for (Transfer& t : transfers_) t.probe = false;
+  if (files_ && ++active_downloads_ == 1) downloading_file = true;
+  if (!lane_ready) job->fail("could not allocate download transport");
+  const bool prepared = lane_ready && (!file || prepare(*job, lane));
+  for (Transfer& t : lane.transfers) t.probe = false;
   if (prepared && !job->cancelled && !job->recovering) {
     { std::lock_guard lock(job->mutex); job->snapshot.state = "downloading"; }
     // A capped download needs few connections: about one per MB/s, so each gets bytes often enough to
@@ -1529,10 +1555,18 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
       windows.push_back({std::move(host), initial});
       return static_cast<unsigned>(windows.size()-1);
     };
+    // The fair share of the 64-connection pool while other downloads run; recomputed each pass so a
+    // new download ramps up as running ones free connections, and this one yields as others start.
+    // With each of N active downloads held to 64/N, the sum stays within 64 without a shared counter
+    // (Daniel's model: the newcomer climbs to its share on freshly freed connections).
+    const auto job_cap = [&] {
+      const unsigned parallel = std::max(1u, active_downloads_.load(std::memory_order_relaxed));
+      return std::max(1u, std::min(limit, max_connections/parallel));
+    };
     const auto allowed = [&] {
       unsigned sum = 0;
       for (const Window& w : windows) sum += w.allowed;
-      return std::min(limit, windows.empty() ? initial : sum);
+      return std::min(job_cap(), windows.empty() ? initial : sum);
     };
     const std::size_t count = job->ranged ? job->completed.size() : 1;
     std::vector<unsigned char> scheduled(count);
@@ -1569,11 +1603,11 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
       }
       last_pass = now; last_wall = wall;
       refill_rate(now);
-      resume_rate_paused(*job);
+      resume_rate_paused(*job, lane);
       unsigned in_flight = 0;
-      for (Transfer& t : transfers_) if (t.active || t.draining) ++in_flight;
-      if (job->request.adaptive) for (Window& w : windows) w.grow(now, limit);
-      for (Transfer& t : transfers_) {
+      for (Transfer& t : lane.transfers) if (t.active || t.draining) ++in_flight;
+      if (job->request.adaptive) for (Window& w : windows) w.grow(now, job_cap());
+      for (Transfer& t : lane.transfers) {
         if (t.draining && !t.pending) {
           t.draining = false; --in_flight; --windows[t.window].in_flight;
           if (t.result == CURLE_OK && t.error.empty()) {
@@ -1589,7 +1623,7 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
             if (!waived[t.piece]) { waived[t.piece] = 1; log_failure(t, t.attempt); }
             requeue(t, t.attempt-1, now+retry_delay(t, 1));
           } else if (refused_connection(t) && forgiven[t.piece] < 16 &&
-                     std::any_of(transfers_.begin(), transfers_.end(), [&](const Transfer& other) {
+                     std::any_of(lane.transfers.begin(), lane.transfers.end(), [&](const Transfer& other) {
                        return other.active && other.window == t.window && other.accepted; })) {
             // The origin is up and only turning new connections away: the range waits for the cooldown's
             // pacing without spending an attempt. A host that refuses for good still fails once these run out.
@@ -1618,7 +1652,7 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
             windows[t.window].accepted(t.started);
         }
         if (t.active && t.cut && t.accepted == t.length) {
-          curl_multi_remove_handle(multi_, t.curl);
+          curl_multi_remove_handle(lane.multi, t.curl);
           finish_transfer(t);
         }
         if (t.active && t.paused) {
@@ -1630,9 +1664,9 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
             if (result != CURLE_OK) job->fail(curl_easy_strerror(result));
           }
         }
-        if (!t.active && !t.draining && in_flight < limit) {
+        if (!t.active && !t.draining && t.curl && in_flight < job_cap()) {
           const unsigned mirror = job->ranged && job->sources.empty() ?
-            pick_mirror(*job, static_cast<unsigned>(&t - transfers_.data())) : 0;
+            pick_mirror(*job, static_cast<unsigned>(&t - lane.transfers.data())) : 0;
           // The first waiting range whose origin has room; manifest sources sit in order, so each
           // source's window is looked up once per pass.
           std::size_t next = 0;
@@ -1671,7 +1705,7 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
               // the victim over two seconds more.
               if (windows[window].cooling(now) && !windows[window].idle) continue;
               Transfer* victim = nullptr;
-              for (Transfer& other : transfers_) if (other.active && other.length-other.accepted >
+              for (Transfer& other : lane.transfers) if (other.active && other.length-other.accepted >
                   (victim ? victim->length-victim->accepted : 2*min_split)) victim = &other;
               if (!victim) continue;
               if (windows[window].refusals && !windows[window].idle) {
@@ -1687,7 +1721,7 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
           }
           t.accepted = 0; t.written = 0;
           if (!file) job->response.clear();
-          if (!configure(t) || curl_multi_add_handle(multi_, t.curl) != CURLM_OK) {
+          if (!configure(t) || curl_multi_add_handle(lane.multi, t.curl) != CURLM_OK) {
             job->fail(t.error.empty() ? "could not schedule transfer" : t.error); break;
           }
           t.active = true; t.window = window; ++in_flight; ++windows[window].in_flight;
@@ -1697,14 +1731,14 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
       }
       int running = 0;
       const auto performing = Clock::now();
-      const auto result = curl_multi_perform(multi_, &running);
-      perform_us_ += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-performing).count();
+      const auto result = curl_multi_perform(lane.multi, &running);
+      lane.perform_us += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-performing).count();
       if (result != CURLM_OK) { job->fail(curl_multi_strerror(result)); break; }
       int left = 0;
-      while (CURLMsg* message = curl_multi_info_read(multi_, &left)) if (message->msg == CURLMSG_DONE) {
+      while (CURLMsg* message = curl_multi_info_read(lane.multi, &left)) if (message->msg == CURLMSG_DONE) {
         Transfer* t = nullptr;
         curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &t);
-        curl_multi_remove_handle(multi_, message->easy_handle);
+        curl_multi_remove_handle(lane.multi, message->easy_handle);
         if (!t) { job->fail("missing transfer identity"); break; }
         t->result = message->data.result;
         {
@@ -1719,20 +1753,20 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
         }
         finish_transfer(*t);
       }
-      if (now-previous >= std::chrono::milliseconds(250)) snapshot(*job, allowed(), now, previous, previous_written);
-      if (now-logged >= std::chrono::seconds(2)) { log_stats(*job, allowed(), logged_received, logged_written); logged = now; }
+      if (now-previous >= std::chrono::milliseconds(250)) snapshot(*job, allowed(), lane, now, previous, previous_written);
+      if (now-logged >= std::chrono::seconds(2)) { log_stats(*job, allowed(), lane, logged_received, logged_written); logged = now; }
       if (job->ranged && now-checkpointed >= std::chrono::seconds(5)) {
         queue_checkpoint(job); checkpointed = now;
       }
-      if (finished < count) curl_multi_poll(multi_, nullptr, 0, 50, nullptr);
+      if (finished < count) curl_multi_poll(lane.multi, nullptr, 0, 50, nullptr);
     }
-    for (Transfer& t : transfers_) {
-      if (t.active) { curl_multi_remove_handle(multi_, t.curl); t.active = false; }
+    for (Transfer& t : lane.transfers) {
+      if (t.active) { curl_multi_remove_handle(lane.multi, t.curl); t.active = false; }
       flush(t);
     }
     // Draining pointers must remain stable until the writer has returned their blocks.
-    while (job->pending) curl_multi_poll(multi_, nullptr, 0, 50, nullptr);
-    snapshot(*job, 0, Clock::now(), previous, previous_written);
+    while (job->pending) curl_multi_poll(lane.multi, nullptr, 0, 50, nullptr);
+    snapshot(*job, 0, lane, Clock::now(), previous, previous_written);
     { std::lock_guard lock(job->mutex); job->snapshot.connections = 0; }
   }
   if (prepared && job->recovering) {
@@ -1753,19 +1787,40 @@ void Service::run_job(const std::shared_ptr<Job>& job) {
     job->snapshot.state = terminal_state(*job);
     job->snapshot.connections = 0; job->finalized = true;
   }
+  if (files_ && --active_downloads_ == 0) downloading_file = false;
+  // Tear down this lane's curl state. Its transfers are drained (the while(job->pending) loop waited
+  // for the writer to return every block), so nothing else refers to them.
+  for (Transfer& t : lane.transfers) {
+    if (t.headers) curl_slist_free_all(t.headers);
+    if (t.curl) curl_easy_cleanup(t.curl);
+  }
+  if (lane.multi) curl_multi_cleanup(lane.multi);
 }
 
 void Service::network_loop() {
+  // The file service runs several downloads at once, each on its own Lane and worker thread; the
+  // request service keeps its one-at-a-time behaviour. At most max_parallel run together, so each
+  // keeps at least 64/max_parallel = 8 connections — plenty for one host.
+  const unsigned max_parallel = files_ ? 8u : 1u;
   for (;;) {
     std::shared_ptr<Job> job;
     {
       std::unique_lock lock(mutex_);
-      wake_.wait(lock, [&] { return stopping_ || !waiting_.empty(); });
-      if (stopping_ && waiting_.empty()) break;
+      wake_.wait(lock, [&] {
+        return (stopping_ && running_workers_ == 0) ||
+               (!stopping_ && !waiting_.empty() && running_workers_ < max_parallel);
+      });
+      if (stopping_ && running_workers_ == 0) break;
       job = waiting_.front(); waiting_.pop_front();
+      ++running_workers_;
     }
-    run_job(job);
-    if (files_) downloading_file = false;
+    // One worker thread per download. The Service is a process-lifetime singleton, so `this` stays
+    // valid; stop() joins this dispatcher, which returns only once running_workers_ reaches zero.
+    std::thread([this, job] {
+      run_job(job);
+      { std::lock_guard lock(mutex_); --running_workers_; }
+      wake_.notify_all();
+    }).detach();
   }
 }
 } // namespace
