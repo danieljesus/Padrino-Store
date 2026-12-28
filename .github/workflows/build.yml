@@ -132,7 +132,9 @@ jobs:
         # already installed, and the feed (releases/latest) always points here. update.zip is the
         # asset for an image install; update-app.zip is the asset for a folder install.
         # Release body = CHANGELOG.md section for the upcoming release (in-app "what's new" list).
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        # Fork test builds: manual (workflow_dispatch) runs only produce the private artifact; a
+        # public release is published only on a push to main.
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -188,7 +190,7 @@ jobs:
         # the catalog branch for that release's version (tools/catalog-update.py). No data
         # changed it, this exits without touching the branch; the release above is already out
         # either way, so a catalog failure marks the run without costing the release.
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/catalog-update.py --feed "$RUNNER_TEMP/baseline-feed.json"
