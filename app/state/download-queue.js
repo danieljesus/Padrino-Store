@@ -197,6 +197,11 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
     // transferring, restarting, streamed }. Several run at once (different services); pump() decides.
     const active = /* @__PURE__ */ new Map();
     const maxActive = Math.max(1, maxParallelDownloads || 4);
+    // Downloads paused only so a browser verification can run. The console reads its browser for one
+    // capture at a time and an active transfer makes it cancel the capture ("cancelled by the app"),
+    // so every running transfer is held while a verification is open and resumed the moment it closes.
+    // Holds job ids, so a transfer the player paused by hand (not in here) is never resumed by us.
+    const pausedForCapture = /* @__PURE__ */ new Set();
     // The clocks of the waits for a busy host (BUSY_RETRY_DELAYS): each waiting job has one, and it
     // asks the queue to start that job again when its own wait is over.
     const retryTimers = /* @__PURE__ */ new Map();
@@ -1089,6 +1094,12 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       } finally {
         unsubscribe?.();
         if (job2.state === "pausing") job2.state = "paused";
+        // Held only for a verification that has already closed: resume now that the pause has settled.
+        if (job2.state === "paused" && pausedForCapture.has(job2.id) && !captures.size) {
+          pausedForCapture.delete(job2.id);
+          job2.state = "queued";
+          job2.error = "";
+        }
         if (COMPLETE.includes(job2.state)) delete job2.launches;
         const restarted = ctx.restarting && job2.state === "queued";
         active.delete(job2);
@@ -1745,6 +1756,9 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
     }
     function canStart(job2) {
       if (active.has(job2) || !ready(job2)) return false;
+      // While a browser verification is open no transfer starts: the console's browser needs the
+      // network quiet, so held jobs wait and new ones hold too until the capture closes.
+      if (captures.size) return false;
       // A console-installer job runs by itself, and nothing starts alongside one.
       for (const other of active.values()) if (consoleBound(other.job)) return false;
       if (consoleBound(job2)) return active.size === 0;
@@ -2063,12 +2077,53 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       change();
       pump(running);
     }
+    // Pause every running transfer so a browser verification can open. Remembers which ones it paused,
+    // so only those resume: a download the player paused by hand stays paused.
+    function holdForCapture() {
+      let held = false;
+      for (const [job2, ctx] of active) {
+        if (job2.state === "pausing" || job2.cancelling) continue;
+        pausedForCapture.add(job2.id);
+        job2.state = "pausing";
+        ctx.cancel?.cancel();
+        ctx.task?.cancel();
+        held = true;
+      }
+      if (held) change();
+    }
+    // The verification closed (captured, failed or cancelled): resume the transfers it paused. Safe to
+    // call more than once and it waits until the transfers have fully settled to "paused"; a straggler
+    // still "pausing" is resumed by execute's own finally once it settles (nothing is left behind).
+    function releaseAfterCapture() {
+      if (captures.size || !pausedForCapture.size) return;
+      let any = false;
+      for (const id of [...pausedForCapture]) {
+        const job2 = jobs.find((other) => other.id === id);
+        if (!job2) {
+          pausedForCapture.delete(id);
+          continue;
+        }
+        if (job2.state !== "paused") continue;
+        pausedForCapture.delete(id);
+        forgetRetry(job2);
+        delete job2.retryAt;
+        delete job2.busyRetries;
+        job2.state = "queued";
+        job2.error = "";
+        any = true;
+      }
+      if (any) {
+        change();
+        pump();
+      }
+    }
     function stopCapture(job2) {
       const session = captures.get(job2.id);
       if (session) {
         captures.delete(job2.id);
         session.cancel.cancel();
         session.task?.cancel();
+        releaseAfterCapture();
       }
       delete job2.captureState;
       delete job2.captureError;
@@ -2149,6 +2204,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
             if (!current()) return;
             console.log("[browser-capture] the set's last volume is as big as the first: the archive goes on past it");
             captures.delete(job2.id);
+            releaseAfterCapture();
             job2.state = "failed";
             job2.error = "Incomplete RAR archive or missing volume.";
             delete job2.captureState;
@@ -2221,6 +2277,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         session.cancel.cancel();
         session.task?.cancel();
         captures.delete(job2.id);
+        releaseAfterCapture();
         job2.state = "awaiting-browser";
         job2.captureState = "failed";
         job2.captureError = error2.message;
@@ -2343,6 +2400,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         session.cancel.cancel();
         session.task?.cancel();
         captures.delete(job2.id);
+        releaseAfterCapture();
         job2.state = "awaiting-browser";
         job2.captureState = "failed";
         job2.captureError = error2.message;
@@ -2568,6 +2626,9 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           if (captures.size) throw new Error("Another download's verification is open. Finish or cancel it first.");
           const session = { cancel: cancellation(), task: null };
           captures.set(id, session);
+          // Hold the running transfers: the console cancels the capture otherwise. They resume by
+          // themselves when this verification closes (stopCapture / the capture's own cleanup).
+          holdForCapture();
           job2.captureState = "preparing";
           delete job2.captureError;
           // A vault's Vikingfile capture takes the vault's longer window, and says so.
