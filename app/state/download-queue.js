@@ -2117,6 +2117,18 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         pump();
       }
     }
+    // A capture must not arm while a real transfer is still being torn down: the console will not open
+    // its browser usably in that moment (tested on hardware - a 64-connection download cancelled right
+    // as the page opens leaves the capture dead, while the same capture with nothing transferring
+    // works). After holdForCapture, wait for the held transfers to actually leave the engine (their
+    // native lanes closed and execute's finally run) before anything opens the browser. Best effort:
+    // it gives up after a few seconds so a transfer that will not settle never blocks a verification.
+    // The idle 127.0.0.1:8095 forge poller is not a transfer and is left alone; it does not block captures.
+    async function awaitHeldDownloadsStopped(timeoutMs = 8e3) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline && [...active.keys()].some((job2) => pausedForCapture.has(job2.id)))
+        await new Promise((resolve) => setTimeout(resolve, 80));
+    }
     function stopCapture(job2) {
       const session = captures.get(job2.id);
       if (session) {
@@ -2175,6 +2187,9 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       const current = () => captures.get(job2.id) === session && jobs.includes(job2) && job2.state === "awaiting-browser";
       let handingOff = false;
       try {
+        // Let the transfers paused for this verification finish stopping before the browser opens.
+        await awaitHeldDownloadsStopped();
+        if (!current()) return;
         const linkPage = vikingLinkPage(source2);
         console.log("[browser-capture] source:", sourceForLog(source2, job2.browserUrl));
         const deadline = Date.now() + LINK_CAPTURE_SECONDS * 1e3;
@@ -2308,6 +2323,9 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       const current = () => captures.get(job2.id) === session && jobs.includes(job2) && job2.state === "awaiting-browser";
       let handingOff = false;
       try {
+        // Let the transfers paused for this verification finish stopping before the browser opens.
+        await awaitHeldDownloadsStopped();
+        if (!current()) return;
         const anchor = captureAnchor(job2.titleId);
         // A LinkVault record's catalog size is the whole vault's, not the file's: compared with the
         // captured file it refused the right one every time. Only a direct host's size is evidence.

@@ -13,7 +13,7 @@ const {BrowserRequired} = await import('./download-sources.js');
 // services can each be verified and then left downloading together overnight.
 const ROOT = '/data';
 
-function harness({bytes = 4096} = {}) {
+function harness({bytes = 4096, settleDelayMs = 0} = {}) {
   const files = new Map();
   const dirs = new Set([ROOT, ROOT + '/downloads', ROOT + '/downloads/files']);
   const fs = {
@@ -43,16 +43,22 @@ function harness({bytes = 4096} = {}) {
         snapshot: {state: 'downloading'},
         subscribe: listener => { listener({state: 'downloading', written: 0, total: bytes}); return () => {}; },
         // Cancelling a transfer (as a pause does) ends its promise, the way the native engine does.
+        // settleDelayMs mimics the native lane taking a moment to tear its connections down: the job
+        // stays "pausing" until then, so a test can see whether a capture waits for it.
         cancel() {
           if (over) return; over = true;
           const i = pending.indexOf(entry); if (i >= 0) pending.splice(i, 1);
-          inFlight--; fail(new Error('cancelled'));
+          const stop = () => { inFlight--; fail(new Error('cancelled')); };
+          if (settleDelayMs) setTimeout(stop, settleDelayMs); else stop();
         },
       };
     },
   };
+  let captureCalls = 0, inFlightAtFirstCapture = null;
   const browserCapture = {
     capture(opts) {
+      captureCalls++;
+      if (inFlightAtFirstCapture === null) inFlightAtFirstCapture = inFlight;
       let fail;
       const done = new Promise((_res, rej) => { fail = rej; });
       return {
@@ -81,6 +87,8 @@ function harness({bytes = 4096} = {}) {
     queue, files,
     settleAll: () => { while (pending.length) pending.shift().run(); },
     inFlight: () => inFlight,
+    captureCalls: () => captureCalls,
+    inFlightAtFirstCapture: () => inFlightAtFirstCapture,
     state: id => queue.snapshot().find(job => job.id === id)?.state,
     job: id => queue.snapshot().find(job => job.id === id),
   };
@@ -135,5 +143,20 @@ test('no queued download starts while a verification is open, and both run once 
   h.queue.cancelBrowserCapture(b);
   assert.equal(await waitFor(() => h.inFlight() === 2), true,
     'A and C should both download once the verification closed');
+  h.settleAll();
+});
+
+test('the capture does not arm until the held download has fully stopped transferring', async () => {
+  // The native lane takes a moment to tear its 64 connections down; the capture must wait for that.
+  const h = harness({settleDelayMs: 150});
+  const a = h.queue.enqueue(game, direct(1, 'vikingfile.com'), ROOT);
+  const b = h.queue.enqueue(game, browser(2, 'akirabox.com'), ROOT);
+  assert.equal(await waitFor(() => h.inFlight() === 1 && h.state(b) === 'awaiting-browser'), true, 'setup');
+  h.queue.openBrowser(b);
+  // The payload must be armed only once nothing is transferring (the hardware-unusable window is
+  // exactly a capture armed while a real download is still being cancelled).
+  assert.equal(await waitFor(() => h.captureCalls() >= 1, 3000), true, 'the capture never armed');
+  assert.equal(h.inFlightAtFirstCapture(), 0, 'the capture armed while a download was still transferring');
+  h.queue.cancelBrowserCapture(b);
   h.settleAll();
 });
