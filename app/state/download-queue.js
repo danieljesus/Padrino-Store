@@ -645,12 +645,47 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       const reason = text.replace(/^Packages\.install\s+\S+:?\s*/i, "").replace(/\s*\(0x[0-9a-zA-Z]+\)\s*$/i, "").trim();
       return `code=0x${code || "none"}${reason ? ` ${reason}` : ""}`;
     };
+    // The console's installer takes one package at a time. Only handing it one waits for this turn:
+    // the downloads themselves run next to each other whatever they turn out to hold. Answers false
+    // when the job is paused or cancelled while it waits.
+    let installerTaken = false;
+    const installerLine = [];
+    function takeInstaller(signal) {
+      if (signal?.aborted) return Promise.resolve(false);
+      if (!installerTaken) {
+        installerTaken = true;
+        return Promise.resolve(true);
+      }
+      return new Promise((resolve) => {
+        installerLine.push(resolve);
+        signal?.addEventListener("abort", () => {
+          const index = installerLine.indexOf(resolve);
+          if (index < 0) return;
+          installerLine.splice(index, 1);
+          resolve(false);
+        });
+      });
+    }
+    function leaveInstaller() {
+      const next = installerLine.shift();
+      if (next) next(true);
+      else installerTaken = false;
+    }
     async function install(job2) {
       const ctx = active.get(job2) || {};
       const paths = job2.packages ?? [job2.downloadDestination || job2.artifact.destination];
       const backport = (path) => /backport/i.test(path);
       const installed = [];
+      let turn = false;
+      ctx.installing = true;
       try {
+        job2.state = "installing";
+        job2.written = 0;
+        job2.total = null;
+        job2.error = "";
+        change();
+        turn = await takeInstaller(ctx.cancel?.signal);
+        if (!turn) throw new Error("Cancelled.");
         for (const path of [...paths.filter((path2) => !backport(path2)), ...paths.filter(backport)]) {
           job2.state = "installing";
           job2.written = 0;
@@ -688,6 +723,9 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         // it by hand". The 11.60 limit is told before the download, in its tips.
         job2.error = error2.message;
         job2.message = t("downloads.installFailed");
+      } finally {
+        if (turn) leaveInstaller();
+        delete ctx.installing;
       }
       job2.bytesPerSecond = 0;
       delete job2.install;
@@ -881,6 +919,14 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         return false;
       }
       if (!link) return false;
+      if (!await takeInstaller(signal)) return job2.state === "pausing";
+      try {
+        return await handToConsole(job2, link);
+      } finally {
+        leaveInstaller();
+      }
+    }
+    async function handToConsole(job2, link) {
       job2.streamTried = true;
       job2.streaming = true;
       job2.state = "installing";
@@ -950,6 +996,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       let task;
       let unsubscribe;
       if (job2.install) {
+        ctx.cancel = cancellation();
         try {
           await install(job2);
         } finally {
@@ -1803,14 +1850,6 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         return sourceKind(source2) || "?";
       }
     }
-    // A job that may hand a package to the console's installer, which takes one at a time: it runs
-    // alone. Only on a console that installs; a plain download kept in Padrino Store ("here") does not.
-    function consoleBound(job2) {
-      if (!canInstall()) return false;
-      if (job2.install) return true;
-      if (job2.streamMode === "here") return false;
-      return STREAMABLE.includes(String(job2.release?.format || "binary").toLowerCase());
-    }
     // Finding out what a source is (its file's link, or a browser check) is apart from downloading it:
     // only a download takes one of the slots. A job whose source is still to be asked runs execute()
     // without a slot, and either stops at "awaiting-browser" or claims one before its transfer.
@@ -1835,7 +1874,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       // No request is made for these: the player sees the check to pass at once, however busy the queue.
       if (needsBrowserAtOnce(source2)) return true;
       if (captures.size) return false;
-      const others = [...active.values()];
+      const others = [...active.values()].filter((other) => !other.job.install);
       if (others.filter((other) => !other.slot).length >= MAX_ASKING) return false;
       const page = source2.requiresBrowser && !RESOLVED_KINDS.has(sourceKind(source2));
       return !others.some((other) => hostKey(other.job) === hostKey(job2) && !(other.slot && page));
@@ -1845,11 +1884,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       // While a browser verification is open no transfer starts: the console's browser needs the
       // network quiet, so held jobs wait and new ones hold too until the capture closes.
       if (captures.size) return false;
-      const others = [...active.values()].filter((other) => other.job !== job2);
-      const holders = others.filter((other) => other.slot);
-      // A console-installer job runs by itself, and nothing starts alongside one.
-      if (holders.some((other) => consoleBound(other.job))) return false;
-      if (consoleBound(job2)) return holders.length === 0;
+      const holders = [...active.values()].filter((other) => other.slot && other.job !== job2);
       if (holders.length >= maxActive) return false;
       // One file at a time per service, so a host is never asked for two downloads together.
       return !holders.some((other) => hostKey(other.job) === hostKey(job2));
@@ -1878,10 +1913,16 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       void execute(job2);
     }
     // Starts every job that can run now: downloads from different services run together (the native
-    // engine shares its 64-connection pool across them); same-host and installer jobs stay serial.
+    // engine shares its 64-connection pool across them); same-host ones stay serial, and so
+    // does what the console's installer is given (takeInstaller).
     function pump(first) {
       for (const job2 of first ? [first, ...jobs] : jobs.slice()) {
         if (active.has(job2) || !ready(job2)) continue;
+        // Installing a file already here downloads nothing: it only waits its turn at the installer.
+        if (job2.install) {
+          if (!captures.size) startJob(job2, false);
+          continue;
+        }
         const source2 = pendingSource(job2);
         if (asksFirst(source2)) {
           if (canAsk(job2, source2)) startJob(job2, false);
@@ -2193,6 +2234,8 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       let held = false;
       for (const [job2, ctx] of active) {
         if (job2.state === "pausing" || job2.cancelling) continue;
+        // Unpacking or installing files already here is no transfer, and stopping it loses its work.
+        if (ctx.installing || job2.state === "extracting") continue;
         pausedForCapture.add(job2.id);
         job2.state = "pausing";
         ctx.cancel?.cancel();
