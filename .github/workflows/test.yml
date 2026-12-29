@@ -1,0 +1,40 @@
+name: test
+
+# The app's own test suite on every push and pull request: 400 tests over the state, the
+# downloads, the i18n locales and the UI rules (font sizes, palette). It runs before build.yml
+# publishes anything, so a broken change is caught while it is still a push, not after a release.
+# The framework suite (ps5-react) is left out on purpose: it needs the native toolchain and is
+# covered by `npm test` locally and by the build itself.
+on:
+  push:
+  pull_request:
+  # Manual runs only: a push with [skip ci] in the message publishes nothing, so the suite can be
+  # re-checked on demand without cutting a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The test loader pins react to ps5-react/node_modules/react/index.js, which comes from the
+      # framework's own npm install and is not in git; without it the suite dies with ENOENT.
+      - name: Install the framework's npm packages
+        working-directory: ps5-react
+        run: npm ci
+
+      - name: Run the app test suite
+        run: npm run test:app
