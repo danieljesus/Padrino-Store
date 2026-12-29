@@ -175,7 +175,9 @@ import { DownloadFormats, Platform, Text, View, motion } from '@ps5-react/core';
     } : error2 ? explainError(error2, Boolean(job2?.release.parts)) : lacking ? { title: t2("download.noFit"), action: spaceAdvice(roots, free, storage, need) } : shadowMount || status === "installed" || status === "streamed" ? null : { title: t2("shadowMount.offTitle"), action: t2("shadowMount.offAction") };
     const notice = job2?.message;
     const pick2 = (index) => {
-      if (index !== selected && job2 && !written && ["awaiting-browser", "failed", "paused"].includes(job2.state)) downloadQueue().remove(job2.id);
+      // Changing the source of a job that has downloaded nothing yet moves it to the picked host
+      // (changeSource) instead of just removing it, so it no longer vanishes or sits queued.
+      if (index !== selected && job2 && !written && ["awaiting-browser", "failed", "paused"].includes(job2.state)) downloadQueue().changeSource(job2.id, releases[index], game);
       setSelected(index);
     };
     const chooseSource = (from) => onRequestDialog({

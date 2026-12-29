@@ -2602,6 +2602,21 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         pump();
         return id;
       },
+      // The player swaps a stuck or unverified download to another host for the same game: the row
+      // they were on moves to the picked source instead of being dropped (picking a source in the
+      // chooser used to just remove the old job, so changing source made it vanish or, once re-added,
+      // sit queued). Only a job that has written nothing yet - awaiting-browser, paused or failed - is
+      // re-sourced; a half-downloaded file is never thrown away. The new source is queued fresh and
+      // reaches its own browser check if it needs one.
+      changeSource(id, release, game) {
+        const job2 = find(id);
+        const written = job2.parts ? job2.parts.some((part) => part.written) : job2.written;
+        if (active.has(job2) || written || !["awaiting-browser", "paused", "failed"].includes(job2.state)) return job2.id;
+        const root2 = job2.root;
+        const streamMode = job2.streamMode;
+        this.remove(id);
+        return this.enqueue(game, release, root2, streamMode ? { streamMode } : {});
+      },
       pause(id) {
         const job2 = find(id);
         if (job2.state === "queued") {
