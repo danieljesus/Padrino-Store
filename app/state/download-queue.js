@@ -12,7 +12,7 @@ import { MAX_LINKS } from '../downloads/pasted-links.js';
 import { t } from '../i18n/core.js';
 import { archivePassword } from './archive-password.js';
 import { debug } from './debug-log.js';
-import { BrowserRequired, archiveRefusal, cancellation, createSourceResolver, sourceKind, webURL } from './download-sources.js';
+import { BrowserRequired, archiveRefusal, cancellation, createSourceResolver, needsBrowserAtOnce, RESOLVED_KINDS, sourceKind, webURL } from './download-sources.js';
 import { LINK_PREFIX, captureAnchor, linkForLog, otherSourceLink, validateCapturedLink } from './browser-links.js';
 import { readJSON } from './read-json.js';
 import { releaseAwake, requestAwake } from './keep-awake.js';
@@ -30,6 +30,8 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
   // (5xx), so the queue asks again by itself after BUSY_RETRY_DELAYS, and only a third refusal
   // fails for the player to pick another source. The wait itself is "queued" with a retryAt clock.
   var BUSY_ANSWER = /HTTP (?:429|5\d\d)\b/;
+  // How many sources are asked for their link at once, apart from the downloads themselves.
+  var MAX_ASKING = 4;
   var BUSY_RETRY_DELAYS = [3 * 60e3, 10 * 60e3];
   // No game, archive or package of any kind is this small: a file under it is the host's error page,
   // an empty body or a redirect stub, and it is refused with the raw answer instead of finishing.
@@ -197,6 +199,9 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
     // transferring, restarting, streamed }. Several run at once (different services); pump() decides.
     const active = /* @__PURE__ */ new Map();
     const maxActive = Math.max(1, maxParallelDownloads || 4);
+    // Jobs whose source was already asked and only wait for a download slot (claimSlot): they are not
+    // asked again until one is free. In memory alone: a new session simply asks once more.
+    const probed = /* @__PURE__ */ new WeakSet();
     // Downloads paused only so a browser verification can run. The console reads its browser for one
     // capture at a time and an active transfer makes it cancel the capture ("cancelled by the app"),
     // so every running transfer is held while a verification is open and resumed the moment it closes.
@@ -993,6 +998,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           change();
         }
         if (job2.state === "pausing") return;
+        if (!claimSlot(job2, ctx)) return;
         if (await streamed(job2, signal) || job2.state === "pausing") return;
         const root2 = storageIdentity(job2);
         if (!job2.rootIdentity) {
@@ -1140,6 +1146,8 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         }
         if (COMPLETE.includes(job2.state)) delete job2.launches;
         const restarted = ctx.restarting && job2.state === "queued";
+        // A stalled download goes straight back to its slot, its new link asked for there.
+        if (restarted) probed.add(job2);
         active.delete(job2);
         // A cancelled download's files are deleted after the queue moves on: deleting tens of GB from a
         // USB drive can take long, and the next download sat "queued" at 0 MB the whole time.
@@ -1597,7 +1605,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       let streamed = null;
       try {
         for (let index = 0; index < job2.parts.length; index++) {
-          if (!streamed && index > 0 && job2.parts[0].completed && fs.exists(job2.parts[0].destination)) streamed = ctx.streamed = await streamSet(job2);
+          if (ctx.slot && !streamed && index > 0 && job2.parts[0].completed && fs.exists(job2.parts[0].destination)) streamed = ctx.streamed = await streamSet(job2);
           job2.partIndex = index;
           const part = job2.parts[index];
           if (job2.state === "pausing") return;
@@ -1620,6 +1628,12 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
             change();
           }
           if (job2.state === "pausing") return;
+          if (!ctx.slot) {
+            if (!claimSlot(job2, ctx)) return;
+            // Its extraction starts only once the set holds a slot.
+            if (index > 0 && job2.parts[0].completed && fs.exists(job2.parts[0].destination)) streamed = ctx.streamed = await streamSet(job2);
+            if (job2.state === "pausing") return;
+          }
           storageIdentity(job2);
           if (!fs.exists(part.destination) && fs.diskUsage(job2.root).free < setNeed(job2, streamed?.written) + MARGIN2)
             throw new Error("Not enough space for the remaining volumes and their extraction. Free space and resume.");
@@ -1689,6 +1703,7 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
         }
       }
       if (job2.state === "pausing") return;
+      if (!ctx.slot && !claimSlot(job2, ctx)) return;
       await extract(job2, job2.parts.map((part) => part.destination), streamed);
       notifications.show(t("downloads.notice.complete"), job2.title);
       if (job2.state === "installer-required" && canInstall()) await install(job2);
@@ -1796,29 +1811,82 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       if (job2.streamMode === "here") return false;
       return STREAMABLE.includes(String(job2.release?.format || "binary").toLowerCase());
     }
-    function canStart(job2) {
-      if (active.has(job2) || !ready(job2)) return false;
+    // Finding out what a source is (its file's link, or a browser check) is apart from downloading it:
+    // only a download takes one of the slots. A job whose source is still to be asked runs execute()
+    // without a slot, and either stops at "awaiting-browser" or claims one before its transfer.
+    function pendingSource(job2) {
+      if (job2.install || job2.directURL || probed.has(job2)) return null;
+      if (!job2.release.parts) return job2.options ? null : job2.release;
+      const index = job2.parts ? job2.parts.findIndex((part) => !(part.completed && fs.exists(part.destination))) : 0;
+      if (index < 0 || job2.parts?.[index].options) return null;
+      return job2.release.parts[index]?.sources?.[job2.parts?.[index].sourceIndex || 0] || null;
+    }
+    function asksFirst(source2) {
+      try {
+        return Boolean(source2) && !["direct", "manifest", "unavailable"].includes(sourceKind(source2));
+      } catch {
+        return false;
+      }
+    }
+    // One question per host at a time, and none while a verification is open (the console's browser
+    // needs the network quiet). A host that is already sending a file is asked only when the answer
+    // is expected to be its page's check: FileKeeper and Rootz are asked for the file itself.
+    function canAsk(job2, source2) {
+      // No request is made for these: the player sees the check to pass at once, however busy the queue.
+      if (needsBrowserAtOnce(source2)) return true;
+      if (captures.size) return false;
+      const others = [...active.values()];
+      if (others.filter((other) => !other.slot).length >= MAX_ASKING) return false;
+      const page = source2.requiresBrowser && !RESOLVED_KINDS.has(sourceKind(source2));
+      return !others.some((other) => hostKey(other.job) === hostKey(job2) && !(other.slot && page));
+    }
+    // Whether a download may run now, next to the ones that hold a slot (the job itself left out).
+    function slotFree(job2) {
       // While a browser verification is open no transfer starts: the console's browser needs the
       // network quiet, so held jobs wait and new ones hold too until the capture closes.
       if (captures.size) return false;
+      const others = [...active.values()].filter((other) => other.job !== job2);
+      const holders = others.filter((other) => other.slot);
       // A console-installer job runs by itself, and nothing starts alongside one.
-      for (const other of active.values()) if (consoleBound(other.job)) return false;
-      if (consoleBound(job2)) return active.size === 0;
-      if (active.size >= maxActive) return false;
+      if (holders.some((other) => consoleBound(other.job))) return false;
+      if (consoleBound(job2)) return holders.length === 0;
+      if (holders.length >= maxActive) return false;
       // One file at a time per service, so a host is never asked for two downloads together.
-      for (const other of active.values()) if (hostKey(other.job) === hostKey(job2)) return false;
-      return true;
+      return !holders.some((other) => hostKey(other.job) === hostKey(job2));
     }
-    function startJob(job2) {
+    // Called with the source just answered. With no slot free the job goes back to the queue, and its
+    // link is dropped: links expire in minutes and a slot can take hours, so it is asked for afresh.
+    function claimSlot(job2, ctx) {
+      if (ctx.slot) return true;
+      if (slotFree(job2)) {
+        ctx.slot = true;
+        return true;
+      }
+      probed.add(job2);
+      delete job2.options;
+      const part = job2.parts?.[job2.partIndex];
+      if (part && !part.completed) delete part.options;
+      job2.state = "queued";
+      job2.message = "";
+      console.log(`[download-queue] ${job2.id}: its source answered; waiting for a download slot`);
+      return false;
+    }
+    function startJob(job2, slot) {
       forgetRetry(job2);
-      active.set(job2, { job: job2, task: null });
+      probed.delete(job2);
+      active.set(job2, { job: job2, task: null, slot });
       void execute(job2);
     }
     // Starts every job that can run now: downloads from different services run together (the native
     // engine shares its 64-connection pool across them); same-host and installer jobs stay serial.
     function pump(first) {
-      if (first && canStart(first)) startJob(first);
-      for (const job2 of jobs.slice()) if (canStart(job2)) startJob(job2);
+      for (const job2 of first ? [first, ...jobs] : jobs.slice()) {
+        if (active.has(job2) || !ready(job2)) continue;
+        const source2 = pendingSource(job2);
+        if (asksFirst(source2)) {
+          if (canAsk(job2, source2)) startJob(job2, false);
+        } else if (slotFree(job2)) startJob(job2, true);
+      }
     }
     // A drive is the id in its downloads/.drive-id, written the first time a download uses it: the
     // root's device:inode changes with every boot on a USB drive, the file stays.
@@ -2598,7 +2666,8 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
           jobs.pop();
           throw error2;
         }
-        if (active.size >= maxActive) console.log(`[download-queue] ${id} queued behind ${active.size} running download(s)`);
+        const running2 = [...active.values()].filter((other) => other.slot).length;
+        if (running2 >= maxActive) console.log(`[download-queue] ${id} queued behind ${running2} running download(s)`);
         pump();
         return id;
       },
@@ -2608,14 +2677,22 @@ import { VIKING_PAGE_PREFIX, describeVikingCapture, linkPageMetadata, requirePar
       // sit queued). Only a job that has written nothing yet - awaiting-browser, paused or failed - is
       // re-sourced; a half-downloaded file is never thrown away. The new source is queued fresh and
       // reaches its own browser check if it needs one.
-      changeSource(id, release, game) {
+      changeSource(id, release, game, { alternatives } = {}) {
         const job2 = find(id);
         const written = job2.parts ? job2.parts.some((part) => part.written) : job2.written;
         if (active.has(job2) || written || !["awaiting-browser", "paused", "failed"].includes(job2.state)) return job2.id;
         const root2 = job2.root;
         const streamMode = job2.streamMode;
+        const index = jobs.indexOf(job2);
         this.remove(id);
-        return this.enqueue(game, release, root2, streamMode ? { streamMode } : {});
+        try {
+          return this.enqueue(game, release, root2, { streamMode, alternatives });
+        } catch (error2) {
+          // The queue refused the new source (its file exists, no space...): the old row stays.
+          jobs.splice(index, 0, job2);
+          change();
+          throw error2;
+        }
       },
       pause(id) {
         const job2 = find(id);

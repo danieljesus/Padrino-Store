@@ -110,11 +110,24 @@ import { fallbacks } from './sources.js';
       }
       if (refusal) setError(refusal);
     };
+    // Moves the job to another source; a refusal (its file exists, no space) is said on the row and
+    // answers false, with the job left on the source it had.
+    const changeSource = (item) => {
+      try {
+        setError("");
+        downloadQueue().changeSource(job2.id, item, game, { alternatives: alternativesFor(item) });
+        return true;
+      } catch (failure) {
+        setError(failure.message);
+        return false;
+      }
+    };
     return {
       status,
       progress: fractionOf(job2),
       advance,
       enqueueMany,
+      changeSource,
       restart: () => action("restart"),
       remove: () => action("remove"),
       deleteFromDisk,

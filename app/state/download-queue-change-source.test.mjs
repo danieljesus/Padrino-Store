@@ -97,6 +97,15 @@ test('changing the source to a direct host leaves a job that downloads, not one 
   h.settleAll();
 });
 
+test('a new source the queue refuses leaves the job on the one it had', async () => {
+  const h = harness();
+  const a = h.queue.enqueue(game, browser('vikA', 'datanodes.to'), ROOT);
+  assert.equal(await waitFor(() => h.job(a)?.state === 'awaiting-browser'), true, 'setup');
+  assert.throws(() => h.queue.changeSource(a, {...direct('dirB', 'vikingfile.com'), unavailableReason: 'Gone.'}, game), /Gone/);
+  assert.deepEqual(h.ids(), [a], 'the old row must not be lost');
+  assert.equal(h.job(a).state, 'awaiting-browser');
+});
+
 test('changeSource never throws away a job that has already downloaded bytes or is running', async () => {
   const h = harness();
   const a = h.queue.enqueue(game, direct('dirA', 'vikingfile.com'), ROOT);

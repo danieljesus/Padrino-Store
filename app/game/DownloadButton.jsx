@@ -177,7 +177,7 @@ import { DownloadFormats, Platform, Text, View, motion } from '@ps5-react/core';
     const pick2 = (index) => {
       // Changing the source of a job that has downloaded nothing yet moves it to the picked host
       // (changeSource) instead of just removing it, so it no longer vanishes or sits queued.
-      if (index !== selected && job2 && !written && ["awaiting-browser", "failed", "paused"].includes(job2.state)) downloadQueue().changeSource(job2.id, releases[index], game);
+      if (index !== selected && job2 && !written && ["awaiting-browser", "failed", "paused"].includes(job2.state) && !download.changeSource(releases[index])) return;
       setSelected(index);
     };
     const chooseSource = (from) => onRequestDialog({

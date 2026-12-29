@@ -49,6 +49,9 @@
     if (release.requiresBrowser || release.source?.startsWith("pegasus")) return "browser";
     return "direct";
   }
+  // Sources that are a browser check by definition: resolve() says so without asking the network.
+  var BROWSER_KINDS = /* @__PURE__ */ new Set(["browser", "datanodes", "buzzheavier"]);
+  var needsBrowserAtOnce = (release) => BROWSER_KINDS.has(sourceKind(release));
   var decode = (value) => value.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
   function absolute(value, base) {
     value = decode(value);
@@ -167,7 +170,7 @@
       if (kind === "manifest") throw new Error("Split manifests must be resolved by the queue.");
       // Buzzheavier's pages sit behind a Cloudflare check only a browser passes (403 to the app,
       // 2026-10-17): its file link is captured from the console's browser, as Datanodes' is.
-      if (kind === "browser" || kind === "datanodes" || kind === "buzzheavier") throw new BrowserRequired(url);
+      if (BROWSER_KINDS.has(kind)) throw new BrowserRequired(url);
       if (kind === "filekeeper") return fileKeeper(url, signal);
       if (kind === "rootz") return rootz(url, signal);
       const response = await request(url, { signal });
@@ -192,4 +195,4 @@
     } };
   }
 
-export { archiveRefusal, BrowserRequired, cancellation, createSourceResolver, RESOLVED_KINDS, sourceKind, webURL };
+export { archiveRefusal, BrowserRequired, cancellation, createSourceResolver, needsBrowserAtOnce, RESOLVED_KINDS, sourceKind, webURL };
